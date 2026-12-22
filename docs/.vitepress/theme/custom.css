@@ -135,6 +135,32 @@
   color: var(--vp-c-brand-1);
 }
 
+.author {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  color: var(--vp-c-text-2);
+  font-size: 14px;
+  font-weight: 500;
+}
+
+.author:hover,
+.site-footer .author {
+  color: var(--vp-c-text-1);
+}
+
+.hero-author {
+  margin-top: 28px;
+  text-align: center;
+}
+
+.VPSidebar .author {
+  margin-top: 16px;
+  padding-top: 16px;
+  border-top: 1px solid var(--vp-c-divider);
+  width: 100%;
+}
+
 .home-only {
   display: none;
 }

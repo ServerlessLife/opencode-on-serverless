@@ -175,6 +175,20 @@ export default defineConfig({
       pattern: `${REPOSITORY}/edit/main/docs/:path`,
       text: 'Edit this page on GitHub',
     },
-    socialLinks: [{ icon: 'github', link: REPOSITORY }],
+    socialLinks: [
+      {
+        icon: {
+          svg: ['light', 'dark']
+            .map(
+              (scheme) =>
+                `<img class="on-${scheme}" src="/author-logo-${scheme}.svg" alt="" width="22" height="26">`,
+            )
+            .join(''),
+        },
+        link: 'https://www.serverlesslife.com',
+        ariaLabel: 'Serverless Life',
+      },
+      { icon: 'github', link: REPOSITORY },
+    ],
   },
 });

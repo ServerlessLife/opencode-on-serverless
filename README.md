@@ -8,6 +8,15 @@
   <strong>Cloud coding agents in your own AWS account</strong><br>
   <a href="https://www.oc-serverless.com">www.oc-serverless.com</a>
 </p>
+<p align="center">
+  <a href="https://www.serverlesslife.com">
+    <picture>
+      <source media="(prefers-color-scheme: dark)" srcset="docs/public/author-logo-dark.svg">
+      <img src="docs/public/author-logo-light.svg" width="40" alt="">
+    </picture><br>
+    By Serverless Life
+  </a>
+</p>
 
 Run [OpenCode](https://opencode.ai) sessions in the cloud, in your own AWS account: open one web
 address, sign in with GitHub, start a session. Each session runs OpenCode in its own Amazon Bedrock
