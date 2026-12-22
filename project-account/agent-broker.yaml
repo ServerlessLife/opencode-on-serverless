@@ -1,0 +1,155 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: >-
+  OpenCode on serverless: a broker for one repository entry (AWS access "Broker in the project
+  account"), for an account that may not trust other accounts. A Lambda behind a function URL
+  hands one-hour credentials of this stack's role to a caller with the entry's token; only the
+  token's SHA-256 is in this stack. Settings opens this template with TokenHash filled in.
+  See docs/guide/aws-access.md, "AWS access for the agent".
+
+# This is the source of the template: scripts/build-template.ts writes the deployable one, with
+# the code of project-account/broker.ts in place of the #include line (package.sh does it).
+
+Parameters:
+  TokenHash:
+    Type: String
+    AllowedPattern: '^[a-f0-9]{64}$'
+    Description: >-
+      SHA-256 of the entry's token, as Settings shows it (filled in by the link). To replace the
+      token: "Replace token" in Settings, then update this stack with the new value.
+  PolicyArns:
+    Type: CommaDelimitedList
+    Default: arn:aws:iam::aws:policy/ReadOnlyAccess
+    Description: >-
+      What the agent may do: managed policy ARNs, separated by commas (for example
+      arn:aws:iam::aws:policy/PowerUserAccess or one of your own)
+  DenySecrets:
+    Type: String
+    AllowedValues: ['true', 'false']
+    Default: 'true'
+    Description: >-
+      true: the agent may not read values that are often secret (Parameter Store values, Secrets
+      Manager values, DynamoDB items), whatever the policies above allow
+
+Conditions:
+  DenySecrets: !Equals [!Ref DenySecrets, 'true']
+
+Resources:
+  BrokerLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      RetentionInDays: 90
+
+  BrokerFunctionRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal: { Service: lambda.amazonaws.com }
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: logs
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action: [logs:CreateLogStream, logs:PutLogEvents]
+                Resource: !GetAtt BrokerLogGroup.Arn
+
+  # What the agent may do. Only the broker's own role may assume it.
+  AgentRole:
+    Type: AWS::IAM::Role
+    Properties:
+      MaxSessionDuration: 3600
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal: { AWS: !GetAtt BrokerFunctionRole.Arn }
+            Action: sts:AssumeRole
+      ManagedPolicyArns: !Ref PolicyArns
+      Policies: !If
+        - DenySecrets
+        - - PolicyName: no-secrets
+            PolicyDocument:
+              Version: '2012-10-17'
+              Statement:
+                - Sid: NoParameterValues
+                  Effect: Deny
+                  Action:
+                    [
+                      ssm:GetParameter,
+                      ssm:GetParameters,
+                      ssm:GetParameterHistory,
+                      ssm:GetParametersByPath,
+                    ]
+                  Resource: '*'
+                - Sid: NoSecretValues
+                  Effect: Deny
+                  Action: secretsmanager:GetSecretValue
+                  Resource: '*'
+                - Sid: NoTableItems
+                  Effect: Deny
+                  Action:
+                    - dynamodb:GetItem
+                    - dynamodb:BatchGetItem
+                    - dynamodb:Query
+                    - dynamodb:Scan
+                    - dynamodb:PartiQLSelect
+                    - dynamodb:GetRecords
+                    - dynamodb:ExportTableToPointInTime
+                  Resource: '*'
+        - !Ref AWS::NoValue
+
+  BrokerFunction:
+    Type: AWS::Lambda::Function
+    Properties:
+      Description: Hands one-hour credentials of the agent role to the OpenCode installation
+      Runtime: nodejs24.x
+      Architectures: [arm64]
+      Handler: index.handler
+      MemorySize: 256
+      Timeout: 10
+      ReservedConcurrentExecutions: 5
+      Role: !GetAtt BrokerFunctionRole.Arn
+      LoggingConfig: { LogGroup: !Ref BrokerLogGroup }
+      Environment:
+        Variables:
+          ROLE_ARN: !GetAtt AgentRole.Arn
+          TOKEN_HASH: !Ref TokenHash
+      Code:
+        # project-account/broker.ts, written in by scripts/build-template.ts
+        ZipFile: |
+          #include project-account/broker.ts
+
+  # The token is the authorization: the installation's token Lambda sends it.
+  BrokerUrl:
+    Type: AWS::Lambda::Url
+    Properties:
+      AuthType: NONE
+      TargetFunctionArn: !GetAtt BrokerFunction.Arn
+
+  BrokerUrlPermission:
+    Type: AWS::Lambda::Permission
+    Properties:
+      FunctionName: !Ref BrokerFunction
+      Action: lambda:InvokeFunctionUrl
+      Principal: '*'
+      FunctionUrlAuthType: NONE
+
+  BrokerInvokePermission:
+    Type: AWS::Lambda::Permission
+    Properties:
+      FunctionName: !Ref BrokerFunction
+      Action: lambda:InvokeFunction
+      Principal: '*'
+      InvokedViaFunctionUrl: true
+
+Outputs:
+  BrokerUrl:
+    Description: Enter it in Settings as the Broker URL
+    Value: !GetAtt BrokerUrl.FunctionUrl
+  AgentRoleArn:
+    Description: The role the agent's credentials are for
+    Value: !GetAtt AgentRole.Arn

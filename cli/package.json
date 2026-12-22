@@ -1,0 +1,29 @@
+{
+  "name": "opencode-on-serverless",
+  "version": "0.1.0",
+  "description": "OpenCode sessions in the cloud, each in its own Bedrock AgentCore microVM — installer",
+  "homepage": "https://www.oc-serverless.com",
+  "license": "MPL-2.0",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/ServerlessLife/opencode-on-serverless.git",
+    "directory": "cli"
+  },
+  "bin": {
+    "opencode-on-serverless": "dist/install.js"
+  },
+  "files": [
+    "dist"
+  ],
+  "type": "module",
+  "scripts": {
+    "build": "tsc -p ../tsconfig.build.json --outDir ../dist && rm -rf dist && cp -R ../dist/cli dist",
+    "prepack": "npm run build"
+  },
+  "release": {
+    "bucket": ""
+  },
+  "engines": {
+    "node": ">=20"
+  }
+}

@@ -1,0 +1,5 @@
+#!/bin/sh
+# gh with a fresh GitHub App token of the repository.
+GH_TOKEN="$(node /app/github-token.ts)" || exit 1
+export GH_TOKEN
+exec /usr/bin/gh "$@"

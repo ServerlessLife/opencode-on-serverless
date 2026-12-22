@@ -1,0 +1,91 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: >-
+  OpenCode on serverless: a role that sessions of one repository entry get one-hour credentials
+  of (AWS access "Role that trusts this installation"). Settings opens this template with the
+  installation's role and the stack name filled in; deploy it in the project account. The role's
+  name starts with the stack's name, which is what the installation allows (opencode-agent-...).
+  See docs/guide/aws-access.md, "AWS access for the agent".
+
+Parameters:
+  InstallationRoleArn:
+    Type: String
+    AllowedPattern: 'arn:aws[a-z-]*:iam::[0-9]{12}:role/.+'
+    Description: The installation's role, as Settings shows it (filled in by the link)
+  ExternalId:
+    Type: String
+    Default: ''
+    AllowedPattern: '^$|^[\w+=,.@:/-]{2,1224}$'
+    Description: >-
+      Optional. Only when this account belongs to someone who does not run the installation;
+      the same value goes into Settings.
+  PolicyArns:
+    Type: CommaDelimitedList
+    Default: arn:aws:iam::aws:policy/ReadOnlyAccess
+    Description: >-
+      What the agent may do: managed policy ARNs, separated by commas (for example
+      arn:aws:iam::aws:policy/PowerUserAccess or one of your own)
+  DenySecrets:
+    Type: String
+    AllowedValues: ['true', 'false']
+    Default: 'true'
+    Description: >-
+      true: the agent may not read values that are often secret (Parameter Store values, Secrets
+      Manager values, DynamoDB items), whatever the policies above allow
+
+Conditions:
+  HasExternalId: !Not [!Equals [!Ref ExternalId, '']]
+  DenySecrets: !Equals [!Ref DenySecrets, 'true']
+
+Resources:
+  Role:
+    Type: AWS::IAM::Role
+    Properties:
+      MaxSessionDuration: 3600
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal: { AWS: !Ref InstallationRoleArn }
+            Action: sts:AssumeRole
+            Condition: !If
+              - HasExternalId
+              - StringEquals: { sts:ExternalId: !Ref ExternalId }
+              - !Ref AWS::NoValue
+      ManagedPolicyArns: !Ref PolicyArns
+      Policies: !If
+        - DenySecrets
+        - - PolicyName: no-secrets
+            PolicyDocument:
+              Version: '2012-10-17'
+              Statement:
+                - Sid: NoParameterValues
+                  Effect: Deny
+                  Action:
+                    [
+                      ssm:GetParameter,
+                      ssm:GetParameters,
+                      ssm:GetParameterHistory,
+                      ssm:GetParametersByPath,
+                    ]
+                  Resource: '*'
+                - Sid: NoSecretValues
+                  Effect: Deny
+                  Action: secretsmanager:GetSecretValue
+                  Resource: '*'
+                - Sid: NoTableItems
+                  Effect: Deny
+                  Action:
+                    - dynamodb:GetItem
+                    - dynamodb:BatchGetItem
+                    - dynamodb:Query
+                    - dynamodb:Scan
+                    - dynamodb:PartiQLSelect
+                    - dynamodb:GetRecords
+                    - dynamodb:ExportTableToPointInTime
+                  Resource: '*'
+        - !Ref AWS::NoValue
+
+Outputs:
+  RoleArn:
+    Description: Enter it in Settings as the Role ARN
+    Value: !GetAtt Role.Arn

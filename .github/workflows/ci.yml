@@ -1,0 +1,128 @@
+# One flow for everything: the checks on every push to main and every pull request, then — on
+# main only, when they passed — the deploy of one installation.
+#
+# Checks: the types, lint and format (oxlint, oxfmt), the local tests (real Lambda handlers
+# against stand-ins for AWS and GitHub), the build, and that the session image builds and its
+# container answers AgentCore's health check.
+#
+# Deploy: signs in to AWS with the role of cicd/github-actions-role.yaml (no stored keys); the
+# settings are repository variables. The job runs in the GitHub environment "installation",
+# which is what the role trusts. Setup: docs/guide/deploy-from-ci.md.
+#
+# The session image is rebuilt only when image/ or versions.env changed: its tag is a hash of
+# them. A new image starts a new runtime version, which takes about ten minutes and erases the
+# saved state of sleeping sessions. A push that changes nothing that is deployed (documentation,
+# tests) leaves the stack as it is: the release is named by its content.
+name: CI
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  checks:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with: { node-version: 24 }
+      - run: npm ci
+      - run: npm run typecheck
+      - run: npm run lint
+      - run: npm run format:check
+      # The tests print one line per case; a script that throws fails the job.
+      - run: npm test
+      - name: The build and the shell scripts
+        run: |
+          npm run build
+          source ./versions.env
+          RELEASE_BUCKET=example-bucket RELEASE_PREFIX=v0.0.0 IMAGE_URI=public.ecr.aws/example/opencode-cloud:v0.0.0 \
+            IMAGE_REPOSITORY_ARN='' RELEASE_VERSION=v0.0.0 OPENCODE_VERSION="$OPENCODE_VERSION" \
+            node scripts/build-template.ts "$RUNNER_TEMP/opencode-cloud.yaml"
+          bash -n build-image.sh package.sh deploy.sh release.sh
+
+  image:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build the session image
+        run: |
+          source ./versions.env
+          docker build --tag session \
+            --build-arg OPENCODE_VERSION="$OPENCODE_VERSION" \
+            --build-arg PLAYWRIGHT_VERSION="$PLAYWRIGHT_VERSION" image
+      - name: The container answers the health check without a session
+        run: |
+          docker run --detach --name session --publish 8080:8080 \
+            --env AWS_REGION=us-east-1 --env STATUS_TABLE=none session
+          for attempt in $(seq 30); do
+            if curl --silent --fail http://127.0.0.1:8080/ping; then exit 0; fi
+            sleep 1
+          done
+          docker logs session
+          exit 1
+      - name: The tools of the image start
+        # /usr/bin/gh: the gh on the path is the wrapper, which needs a session for its token.
+        run: docker exec session sh -c 'opencode --version && git --version && /usr/bin/gh --version && aws --version && node --version'
+
+  deploy:
+    needs: [checks, image]
+    # Not for pull requests. A repository without the setup (a fork, or before docs/guide/deploy-from-ci.md was
+    # followed) skips the job.
+    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main' && vars.DEPLOY_ROLE_ARN != ''
+    runs-on: ubuntu-latest
+    environment: installation
+    permissions:
+      id-token: write
+      contents: read
+    concurrency:
+      group: deploy
+      cancel-in-progress: false
+    env:
+      AWS_REGION: ${{ vars.AWS_REGION }}
+      STACK_NAME: ${{ vars.STACK_NAME }}
+      IMAGE_REPOSITORY: ${{ vars.IMAGE_REPOSITORY }}
+      IMAGE_REPOSITORY_ARN: ${{ vars.IMAGE_REPOSITORY_ARN }}
+      ARTIFACT_BUCKET: ${{ vars.ARTIFACT_BUCKET }}
+      CLOUDFORMATION_ROLE_ARN: ${{ vars.CLOUDFORMATION_ROLE_ARN }}
+      # Optional settings: all variables, as JSON (see "Settings" below).
+      VARIABLES: ${{ toJSON(vars) }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with: { node-version: 24 }
+      - run: npm ci
+      - uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ vars.DEPLOY_ROLE_ARN }}
+          aws-region: ${{ vars.AWS_REGION }}
+      - name: Settings
+        # Every other setting of config.example.env that is a variable and not empty, written to
+        # the config.env the scripts read. One that is not set keeps the stack's current value.
+        # GitHub allows no variable name that starts with GITHUB_: GITHUB_MODE is named GH_MODE.
+        run: |
+          for name in NAME_PREFIX RUNTIME_NAME FIRST_ADMIN GITHUB_MODE CLIENT_ID_PARAMETER \
+            CLIENT_SECRET_PARAMETER PRIVATE_KEY_PARAMETER \
+            SHARED_TOKEN_PARAMETER USER_TOKEN_PATH SHARED_ENV_PATH USER_ENV_PATH AWS_KEYS_PATH \
+            AGENT_ROLE_PATTERN SESSION_POLICY_ARNS ARTIFACT_PREFIX; do
+            value="$(jq -r --arg name "${name/#GITHUB_/GH_}" '.[$name] // ""' <<<"$VARIABLES")"
+            if [[ -n $value ]]; then printf '%s=%q\n' "$name" "$value" >>config.env; fi
+          done
+      - name: Session image (only when it changed)
+        run: |
+          tag="image-$(cat versions.env image/* | sha256sum | cut -c1-16)"
+          echo "IMAGE_TAG=$tag" >>"$GITHUB_ENV"
+          repository_name="${IMAGE_REPOSITORY#*/}"
+          if aws ecr describe-images --repository-name "$repository_name" --image-ids "imageTag=$tag" >/dev/null 2>&1; then
+            echo "Image $tag exists; not rebuilt."
+          else
+            IMAGE_TAG="$tag" ./build-image.sh
+          fi
+      - name: Deploy
+        run: ./deploy.sh
+      - name: Address
+        run: |
+          aws cloudformation describe-stacks --stack-name "$STACK_NAME" \
+            --query "Stacks[0].Outputs[?OutputKey=='Address'].OutputValue" --output text >>"$GITHUB_STEP_SUMMARY"

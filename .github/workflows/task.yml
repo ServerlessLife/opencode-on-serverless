@@ -1,0 +1,34 @@
+# Starts a task on an OpenCode cloud installation by hand: a session for this repository that
+# begins working on the prompt. Copy this file into any repository of the installation (there,
+# replace `uses: ./.github/actions/start-task` by `uses: ServerlessLife/opencode-on-serverless/.github/actions/start-task@v1` and drop
+# the checkout). Needed: the repository variable OPENCODE_CLOUD_URL (the installation's address)
+# and, in the installation's Settings, the switch that lets a repository entry start tasks.
+name: OpenCode task
+on:
+  workflow_dispatch:
+    inputs:
+      prompt:
+        description: What the agent should do (say so if it should push a branch or open a pull request)
+        required: true
+      model:
+        description: Model as <provider>/<model>; empty for OpenCode's default
+        required: false
+      entry:
+        description: Name of the repository entry in Settings; empty when only one allows tasks
+        required: false
+permissions:
+  id-token: write
+  contents: read
+jobs:
+  task:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - id: start
+        uses: ./.github/actions/start-task
+        with:
+          url: ${{ vars.OPENCODE_CLOUD_URL }}
+          prompt: ${{ inputs.prompt }}
+          model: ${{ inputs.model }}
+          entry: ${{ inputs.entry }}
+      - run: echo "Session ${{ steps.start.outputs.name }} works on branch ${{ steps.start.outputs.branch }} — ${{ steps.start.outputs.url }}" >> "$GITHUB_STEP_SUMMARY"

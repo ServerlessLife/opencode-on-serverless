@@ -1,0 +1,930 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: >-
+  OpenCode cloud sessions: every session runs OpenCode in its own Bedrock AgentCore Runtime microVM,
+  behind one CloudFront address with GitHub login. See README.md.
+
+# This is the source of the template: scripts/build-template.ts writes the deployable one, with
+# the code of template/*.ts in place of the #include lines and the release's values in place of
+# the marks in double angle brackets (where its files are, its session image, its version;
+# scripts/build-template.ts lists them). deploy.sh and release.sh do that first. A template
+# therefore names its release: switching to another release is replacing the template.
+
+Parameters:
+  NamePrefix:
+    Type: String
+    Default: opencode-cloud
+    Description: Prefix of the Lambda function names and other named resources
+  RuntimeName:
+    Type: String
+    Default: opencode_cloud
+    AllowedPattern: '[a-zA-Z][a-zA-Z0-9_]{0,47}'
+    Description: AgentCore runtime name (letters, digits and underscores)
+  ImageArchitecture:
+    Type: String
+    Default: X86_64
+    AllowedValues: [X86_64, ARM64]
+  FirstAdmin:
+    Type: String
+    AllowedPattern: '[a-zA-Z0-9][a-zA-Z0-9-]{0,38}'
+    Description: >-
+      GitHub user name of the first admin. Until an admin saves settings on the admin page
+      (repositories, who may sign in, more admins), only this user can sign in.
+  GitHubMode:
+    Type: String
+    Default: app
+    AllowedValues: [app, token, oauth]
+    Description: >-
+      How people sign in and how sessions reach GitHub. app: a GitHub App (sign-in through it,
+      1-hour tokens per repository). token: everyone pastes their own GitHub token, which their
+      sessions use (no app needed). oauth: sign-in through a classic OAuth App, sessions use one
+      shared token.
+  ClientIdParameter:
+    Type: String
+    Default: /opencode-cloud/github-app-client-id
+    Description: >-
+      Modes app and oauth: parameter with the Client ID of the GitHub App or OAuth App. Read when
+      the Lambdas start, so setting up or replacing the App needs no stack update.
+  ClientSecretParameter:
+    Type: String
+    Default: /opencode-cloud/github-app-client-secret
+    Description: 'Modes app and oauth: SecureString parameter with the client secret'
+  PrivateKeyParameter:
+    Type: String
+    Default: /opencode-cloud/github-app-private-key
+    Description: 'Mode app: SecureString parameter with the GitHub App private key (PEM)'
+  SharedTokenParameter:
+    Type: String
+    Default: /opencode-cloud/github-token
+    Description: 'Mode oauth: SecureString parameter with the GitHub token all sessions use'
+  UserTokenPath:
+    Type: String
+    Default: /opencode-cloud-session/github-tokens
+    Description: >-
+      Mode token: Parameter Store path where the portal stores each person's GitHub token
+      (<path>/<GitHub user>)
+  SessionEnvPath:
+    Type: String
+    Default: /opencode-cloud-session/env
+    Description: >-
+      Parameter Store path of the shared model provider keys: its parameters become environment
+      variables of OpenCode in every session (the last path segment is the variable name).
+      Admins manage them on the admin page.
+  UserEnvPath:
+    Type: String
+    Default: /opencode-cloud-session/users
+    Description: >-
+      Parameter Store path of the personal model provider keys (<path>/<GitHub user>/<NAME>);
+      a person's own keys replace shared keys of the same name in their sessions
+  AwsKeysPath:
+    Type: String
+    Default: /opencode-cloud-session/aws-keys
+    Description: >-
+      Parameter Store path where the portal stores a repository entry's AWS secret: the keys
+      of an IAM user (method "Access keys") or a broker's token (method "Broker in the project
+      account"), at <path>/<entry id>; only the token Lambda reads them
+  AgentRolePattern:
+    Type: String
+    Default: arn:aws:iam::*:role/opencode-agent-*
+    Description: >-
+      Roles the installation may assume for sessions (AWS access method "Role that trusts this
+      installation"). The default allows any account, but only roles named opencode-agent-...
+  TokenAudience:
+    Type: String
+    Default: opencode-cloud
+    Description: Audience of the login tokens
+  SessionPolicyArns:
+    Type: CommaDelimitedList
+    Default: ''
+    Description: >-
+      Optional: managed policies of the session VMs' role, for AWS access in this same account
+      by every session of every repository. Empty (the default): sessions reach AWS only as a
+      repository's settings on the admin page allow.
+
+# The release's files (portal.zip, token.zip, setup.zip, web.json, web/) are in the release
+# bucket, which may be in another region: the stack copies what it needs. A published release has
+# a version; a build of your own (deploy.sh) has none.
+Conditions:
+  HasImageRepository: !Not [!Equals ['<<IMAGE_REPOSITORY_ARN>>', '']]
+  IsRelease: !Not [!Equals ['<<RELEASE_VERSION>>', '']]
+  HasSessionPolicies: !Not [!Equals [!Join ['', !Ref SessionPolicyArns], '']]
+
+Resources:
+  # ---------- Sign-in tokens ----------
+  # A signed-in person's requests carry a token signed by this AWS account (IAM outbound identity
+  # federation), which AgentCore checks. The feature is switched on once per account; this finds
+  # the account's issuer and switches the feature on if nobody has. Deleting the stack leaves it
+  # on: other things in the account may use it.
+  TokenIssuerRole:
+    Type: AWS::IAM::Role
+    Properties:
+      PermissionsBoundary: !If [IsRelease, !Ref Boundary, !Ref AWS::NoValue]
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal: { Service: lambda.amazonaws.com }
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole
+      Policies:
+        - PolicyName: federation
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action:
+                  - iam:GetOutboundWebIdentityFederationInfo
+                  - iam:EnableOutboundWebIdentityFederation
+                Resource: '*'
+
+  TokenIssuerFunction:
+    Type: AWS::Lambda::Function
+    Properties:
+      FunctionName: !Sub ${NamePrefix}-token-issuer
+      Runtime: nodejs22.x
+      Handler: issuer.handler
+      Timeout: 60
+      Role: !GetAtt TokenIssuerRole.Arn
+      Code: { S3Bucket: !Ref CodeBucket, S3Key: !GetAtt SiteDeploy.SetupKey }
+
+  TokenIssuer:
+    Type: Custom::TokenIssuer
+    Properties:
+      ServiceToken: !GetAtt TokenIssuerFunction.Arn
+
+  # ---------- Session VMs ----------
+  SessionRole:
+    Type: AWS::IAM::Role
+    Properties:
+      PermissionsBoundary: !If [IsRelease, !Ref Boundary, !Ref AWS::NoValue]
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal: { Service: bedrock-agentcore.amazonaws.com }
+            Action: sts:AssumeRole
+            Condition:
+              StringEquals: { aws:SourceAccount: !Ref AWS::AccountId }
+      ManagedPolicyArns:
+        !If [HasSessionPolicies, !Ref SessionPolicyArns, !Ref AWS::NoValue]
+      Policies:
+        - PolicyName: session
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action: ecr:GetAuthorizationToken
+                Resource: '*'
+              - !If
+                - HasImageRepository
+                - Effect: Allow
+                  Action:
+                    - ecr:BatchGetImage
+                    - ecr:GetDownloadUrlForLayer
+                    - ecr:BatchCheckLayerAvailability
+                  Resource: '<<IMAGE_REPOSITORY_ARN>>'
+                - !Ref AWS::NoValue
+              - Effect: Allow
+                Action:
+                  - logs:CreateLogGroup
+                  - logs:CreateLogStream
+                  - logs:PutLogEvents
+                  - logs:DescribeLogStreams
+                  - logs:DescribeLogGroups
+                Resource: !Sub arn:aws:logs:${AWS::Region}:${AWS::AccountId}:log-group:/aws/bedrock-agentcore/runtimes/*
+              - Effect: Allow
+                Action: [lambda:InvokeFunctionUrl, lambda:InvokeFunction]
+                Resource: !GetAtt TokenFunction.Arn
+              - Effect: Allow
+                Action: [dynamodb:GetItem, dynamodb:PutItem]
+                Resource: !GetAtt StatusTable.Arn
+              # The VMs share this role, so no VM may read keys itself (whatever the session
+              # policies allow): each gets its own from the token Lambda.
+              - Effect: Deny
+                Action: ssm:*
+                Resource:
+                  - !Sub arn:aws:ssm:${AWS::Region}:${AWS::AccountId}:parameter${SessionEnvPath}
+                  - !Sub arn:aws:ssm:${AWS::Region}:${AWS::AccountId}:parameter${SessionEnvPath}/*
+                  - !Sub arn:aws:ssm:${AWS::Region}:${AWS::AccountId}:parameter${UserEnvPath}
+                  - !Sub arn:aws:ssm:${AWS::Region}:${AWS::AccountId}:parameter${UserEnvPath}/*
+                  - !Sub arn:aws:ssm:${AWS::Region}:${AWS::AccountId}:parameter${UserTokenPath}
+                  - !Sub arn:aws:ssm:${AWS::Region}:${AWS::AccountId}:parameter${UserTokenPath}/*
+                  - !Sub arn:aws:ssm:${AWS::Region}:${AWS::AccountId}:parameter${SharedTokenParameter}
+                  - !Sub arn:aws:ssm:${AWS::Region}:${AWS::AccountId}:parameter${ClientSecretParameter}
+                  - !Sub arn:aws:ssm:${AWS::Region}:${AWS::AccountId}:parameter${PrivateKeyParameter}
+                  - !Sub arn:aws:ssm:${AWS::Region}:${AWS::AccountId}:parameter${AwsKeysPath}
+                  - !Sub arn:aws:ssm:${AWS::Region}:${AWS::AccountId}:parameter${AwsKeysPath}/*
+
+  Runtime:
+    Type: AWS::BedrockAgentCore::Runtime
+    Properties:
+      AgentRuntimeName: !Ref RuntimeName
+      Description: OpenCode cloud sessions
+      AgentRuntimeArtifact:
+        ContainerConfiguration: { ContainerUri: '<<IMAGE_URI>>' }
+      RoleArn: !GetAtt SessionRole.Arn
+      NetworkConfiguration: { NetworkMode: PUBLIC }
+      ProtocolConfiguration: HTTP
+      PlatformVersion: V2
+      CpuConfigurations: [{ Architecture: !Ref ImageArchitecture }]
+      # The session's own wrapper decides when it is idle (the user's sleep setting) and keeps the
+      # VM up until then; AgentCore's idle time only follows that decision, so it is the minimum.
+      LifecycleConfiguration: { IdleRuntimeSessionTimeout: 60 }
+      FilesystemConfigurations:
+        - SessionStorage: { MountPath: /mnt/session }
+      AuthorizerConfiguration:
+        CustomJWTAuthorizer:
+          DiscoveryUrl: !Sub ${TokenIssuer.Issuer}/.well-known/openid-configuration
+          AllowedAudience: [!Ref TokenAudience]
+      EnvironmentVariables:
+        TOKEN_URL: !GetAtt TokenUrl.FunctionUrl
+        STATUS_TABLE: !Ref StatusTable
+
+  # CloudFormation cannot set the session port (allowedPorts) and drops it on every runtime update,
+  # so this custom resource sets it again after each new runtime version.
+  PortsRole:
+    Type: AWS::IAM::Role
+    Properties:
+      PermissionsBoundary: !If [IsRelease, !Ref Boundary, !Ref AWS::NoValue]
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal: { Service: lambda.amazonaws.com }
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole
+      Policies:
+        - PolicyName: ports
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action:
+                  - bedrock-agentcore:GetAgentRuntime
+                  - bedrock-agentcore:UpdateAgentRuntime
+                Resource: !GetAtt Runtime.AgentRuntimeArn
+              - Effect: Allow
+                Action: iam:PassRole
+                Resource: !GetAtt SessionRole.Arn
+
+  PortsFunction:
+    Type: AWS::Lambda::Function
+    Properties:
+      FunctionName: !Sub ${NamePrefix}-ports
+      Runtime: nodejs22.x
+      Handler: ports.handler
+      Timeout: 600
+      Role: !GetAtt PortsRole.Arn
+      Code: { S3Bucket: !Ref CodeBucket, S3Key: !GetAtt SiteDeploy.SetupKey }
+
+  Ports:
+    Type: Custom::SessionPorts
+    Properties:
+      ServiceToken: !GetAtt PortsFunction.Arn
+      ServiceTimeout: 660
+      RuntimeId: !GetAtt Runtime.AgentRuntimeId
+      RuntimeVersion: !GetAtt Runtime.AgentRuntimeVersion
+      Port: 8081
+
+  # ---------- GitHub token for the session VMs ----------
+  TokenRole:
+    Type: AWS::IAM::Role
+    Properties:
+      PermissionsBoundary: !If [IsRelease, !Ref Boundary, !Ref AWS::NoValue]
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal: { Service: lambda.amazonaws.com }
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole
+      Policies:
+        - PolicyName: key
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action: ssm:GetParameter
+                Resource:
+                  - !Sub arn:aws:ssm:${AWS::Region}:${AWS::AccountId}:parameter${ClientIdParameter}
+                  - !Sub arn:aws:ssm:${AWS::Region}:${AWS::AccountId}:parameter${PrivateKeyParameter}
+                  - !Sub arn:aws:ssm:${AWS::Region}:${AWS::AccountId}:parameter${SharedTokenParameter}
+                  - !Sub arn:aws:ssm:${AWS::Region}:${AWS::AccountId}:parameter${UserTokenPath}/*
+                  - !Sub arn:aws:ssm:${AWS::Region}:${AWS::AccountId}:parameter${AwsKeysPath}/*
+              # AWS access for sessions: assume the project's role.
+              - Effect: Allow
+                Action: sts:AssumeRole
+                Resource: !Ref AgentRolePattern
+              - Effect: Allow
+                Action: dynamodb:GetItem
+                Resource: [!GetAtt SettingsTable.Arn, !GetAtt SessionsTable.Arn]
+              - Effect: Allow
+                Action: ssm:GetParametersByPath
+                Resource:
+                  - !Sub arn:aws:ssm:${AWS::Region}:${AWS::AccountId}:parameter${SessionEnvPath}
+                  - !Sub arn:aws:ssm:${AWS::Region}:${AWS::AccountId}:parameter${UserEnvPath}/*
+              - Effect: Allow
+                Action: kms:Decrypt
+                Resource: '*'
+                Condition:
+                  StringEquals:
+                    kms:ViaService: !Sub ssm.${AWS::Region}.amazonaws.com
+
+  TokenFunction:
+    Type: AWS::Lambda::Function
+    Properties:
+      FunctionName: !Sub ${NamePrefix}-token
+      Runtime: nodejs22.x
+      Handler: index.handler
+      Timeout: 20
+      MemorySize: 256
+      Role: !GetAtt TokenRole.Arn
+      Code: { S3Bucket: !Ref CodeBucket, S3Key: !GetAtt SiteDeploy.TokenKey }
+      Environment:
+        Variables:
+          GITHUB_MODE: !Ref GitHubMode
+          CLIENT_ID_PARAMETER: !Ref ClientIdParameter
+          PRIVATE_KEY_PARAMETER: !Ref PrivateKeyParameter
+          SHARED_TOKEN_PARAMETER: !Ref SharedTokenParameter
+          USER_TOKEN_PATH: !Ref UserTokenPath
+          AWS_KEYS_PATH: !Ref AwsKeysPath
+          SETTINGS_TABLE: !Ref SettingsTable
+          SESSIONS_TABLE: !Ref SessionsTable
+          SHARED_ENV_PATH: !Ref SessionEnvPath
+          USER_ENV_PATH: !Ref UserEnvPath
+
+  TokenUrl:
+    Type: AWS::Lambda::Url
+    Properties:
+      { TargetFunctionArn: !GetAtt TokenFunction.Arn, AuthType: AWS_IAM }
+
+  # ---------- Portal: login and session list ----------
+  # The installation's settings: repositories, admins and who may sign in (written by the admin page).
+  SettingsTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - { AttributeName: id, AttributeType: S }
+      KeySchema:
+        - { AttributeName: id, KeyType: HASH }
+
+  SessionsTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - { AttributeName: login, AttributeType: S }
+        - { AttributeName: id, AttributeType: S }
+      KeySchema:
+        - { AttributeName: login, KeyType: HASH }
+        - { AttributeName: id, KeyType: RANGE }
+
+  # What the session VMs report about themselves (state, branch, conversations) and each user's
+  # settings. Kept apart from the sessions table, which holds the sessions' passwords: the VMs
+  # share one role and may read and write only this table.
+  StatusTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - { AttributeName: login, AttributeType: S }
+        - { AttributeName: id, AttributeType: S }
+      KeySchema:
+        - { AttributeName: login, KeyType: HASH }
+        - { AttributeName: id, KeyType: RANGE }
+
+  PortalRole:
+    Type: AWS::IAM::Role
+    Properties:
+      PermissionsBoundary: !If [IsRelease, !Ref Boundary, !Ref AWS::NoValue]
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal: { Service: lambda.amazonaws.com }
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole
+      Policies:
+        - PolicyName: portal
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action: ssm:GetParameter
+                Resource:
+                  - !Sub arn:aws:ssm:${AWS::Region}:${AWS::AccountId}:parameter${ClientIdParameter}
+                  - !Sub arn:aws:ssm:${AWS::Region}:${AWS::AccountId}:parameter${ClientSecretParameter}
+              # Mode token: the portal stores a person's GitHub token at sign-in; it never reads one.
+              - Effect: Allow
+                Action: [ssm:PutParameter, ssm:DeleteParameter]
+                Resource:
+                  - !Sub arn:aws:ssm:${AWS::Region}:${AWS::AccountId}:parameter${UserTokenPath}/*
+                  - !Sub arn:aws:ssm:${AWS::Region}:${AWS::AccountId}:parameter${AwsKeysPath}/*
+              # Model keys: the portal lists names, stores and removes; it never reads a value back.
+              - Effect: Allow
+                Action:
+                  [
+                    ssm:GetParametersByPath,
+                    ssm:PutParameter,
+                    ssm:DeleteParameter,
+                  ]
+                Resource:
+                  - !Sub arn:aws:ssm:${AWS::Region}:${AWS::AccountId}:parameter${SessionEnvPath}
+                  - !Sub arn:aws:ssm:${AWS::Region}:${AWS::AccountId}:parameter${SessionEnvPath}/*
+                  - !Sub arn:aws:ssm:${AWS::Region}:${AWS::AccountId}:parameter${UserEnvPath}/*
+              - Effect: Allow
+                Action: [kms:Decrypt, kms:Encrypt, kms:GenerateDataKey]
+                Resource: '*'
+                Condition:
+                  StringEquals:
+                    kms:ViaService: !Sub ssm.${AWS::Region}.amazonaws.com
+              - Effect: Allow
+                Action: [sts:GetWebIdentityToken, sts:TagGetWebIdentityToken]
+                Resource: '*'
+              - Effect: Allow
+                Action:
+                  [
+                    dynamodb:Query,
+                    dynamodb:GetItem,
+                    dynamodb:PutItem,
+                    dynamodb:UpdateItem,
+                    dynamodb:DeleteItem,
+                  ]
+                Resource: [!GetAtt SessionsTable.Arn, !GetAtt StatusTable.Arn]
+              - Effect: Allow
+                Action: [dynamodb:GetItem, dynamodb:PutItem]
+                Resource: !GetAtt SettingsTable.Arn
+              - Effect: Allow
+                Action: lambda:InvokeFunction
+                Resource: !GetAtt TokenFunction.Arn
+              # A release: an admin may switch the installation to another published release,
+              # which only the release bucket's templates can be, deployed as the updater role.
+              - !If
+                - IsRelease
+                - Effect: Allow
+                  Action: cloudformation:UpdateStack
+                  Resource: !Ref AWS::StackId
+                  Condition:
+                    StringLike:
+                      cloudformation:TemplateUrl: 'https://<<RELEASE_BUCKET>>.s3.amazonaws.com/*'
+                    StringEquals:
+                      cloudformation:RoleArn: !GetAtt UpdaterRole.Arn
+                - !Ref AWS::NoValue
+              - !If
+                - IsRelease
+                - Effect: Allow
+                  Action: cloudformation:DescribeStacks
+                  Resource: !Ref AWS::StackId
+                - !Ref AWS::NoValue
+              - !If
+                - IsRelease
+                - Effect: Allow
+                  Action: cloudformation:GetTemplateSummary
+                  Resource: '*'
+                - !Ref AWS::NoValue
+              # CloudFormation reads a template with its caller's permissions.
+              - !If
+                - IsRelease
+                - Effect: Allow
+                  Action: s3:GetObject
+                  Resource: 'arn:aws:s3:::<<RELEASE_BUCKET>>/*'
+                - !Ref AWS::NoValue
+              - !If
+                - IsRelease
+                - Effect: Allow
+                  Action: iam:PassRole
+                  Resource: !GetAtt UpdaterRole.Arn
+                  Condition:
+                    StringEquals:
+                      iam:PassedToService: cloudformation.amazonaws.com
+                - !Ref AWS::NoValue
+
+  PortalFunction:
+    Type: AWS::Lambda::Function
+    Properties:
+      FunctionName: !Sub ${NamePrefix}-portal
+      Runtime: nodejs22.x
+      Handler: index.handler
+      Timeout: 120
+      MemorySize: 256
+      Role: !GetAtt PortalRole.Arn
+      Code: { S3Bucket: !Ref CodeBucket, S3Key: !GetAtt SiteDeploy.PortalKey }
+      Environment:
+        Variables:
+          GITHUB_MODE: !Ref GitHubMode
+          USER_TOKEN_PATH: !Ref UserTokenPath
+          CLIENT_ID_PARAMETER: !Ref ClientIdParameter
+          CLIENT_SECRET_PARAMETER: !Ref ClientSecretParameter
+          FIRST_ADMIN: !Ref FirstAdmin
+          TOKEN_FUNCTION: !Ref TokenFunction
+          AUDIENCE: !Ref TokenAudience
+          TABLE: !Ref SessionsTable
+          STATUS_TABLE: !Ref StatusTable
+          SETTINGS_TABLE: !Ref SettingsTable
+          SHARED_ENV_PATH: !Ref SessionEnvPath
+          USER_ENV_PATH: !Ref UserEnvPath
+          AWS_KEYS_PATH: !Ref AwsKeysPath
+          TOKEN_ROLE_ARN: !GetAtt TokenRole.Arn
+          # Where Settings' "Create role" and "Create broker" links take their templates from.
+          TEMPLATES_URL: https://<<RELEASE_BUCKET>>.s3.amazonaws.com/<<RELEASE_PREFIX>>
+          RUNTIME_ARN: !GetAtt Runtime.AgentRuntimeArn
+          # What this installation runs, and (a release) where the other releases are.
+          RELEASE_VERSION: '<<RELEASE_VERSION>>'
+          RELEASE_BUILD: '<<RELEASE_PREFIX>>'
+          RELEASE_BUCKET: '<<RELEASE_BUCKET>>'
+          OPENCODE_VERSION: '<<OPENCODE_VERSION>>'
+          STACK_ID: !Ref AWS::StackId
+          UPDATER_ROLE_ARN: !If [IsRelease, !GetAtt UpdaterRole.Arn, '']
+
+  PortalUrl:
+    Type: AWS::Lambda::Url
+    Properties:
+      { TargetFunctionArn: !GetAtt PortalFunction.Arn, AuthType: AWS_IAM }
+
+  PortalOac:
+    Type: AWS::CloudFront::OriginAccessControl
+    Properties:
+      OriginAccessControlConfig:
+        Name: !Sub ${NamePrefix}-portal
+        OriginAccessControlOriginType: lambda
+        SigningBehavior: always
+        SigningProtocol: sigv4
+
+  PortalPermissionUrl:
+    Type: AWS::Lambda::Permission
+    Properties:
+      FunctionName: !Ref PortalFunction
+      Action: lambda:InvokeFunctionUrl
+      Principal: cloudfront.amazonaws.com
+      SourceArn: !Sub arn:aws:cloudfront::${AWS::AccountId}:distribution/${Distribution}
+
+  PortalPermissionInvoke:
+    Type: AWS::Lambda::Permission
+    Properties:
+      FunctionName: !Ref PortalFunction
+      Action: lambda:InvokeFunction
+      Principal: cloudfront.amazonaws.com
+      SourceArn: !Sub arn:aws:cloudfront::${AWS::AccountId}:distribution/${Distribution}
+
+  # ---------- Updates to another release (a release only) ----------
+  # The portal switches the installation to another published release with a stack update that
+  # CloudFormation runs as this role. It may change only what the template holds (names of the
+  # stack), and every role of the stack carries the boundary below, so no release can give the
+  # installation more than this boundary, whoever publishes it. Both are kept when the stack is
+  # deleted: the role is what deletes it, and the boundary may not be removed by the role.
+  Boundary:
+    Type: AWS::IAM::ManagedPolicy
+    Condition: IsRelease
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties:
+      # Named, so that the policy can name itself below; the stack's id keeps the name unique
+      # when a stack of the same name is created after this one was deleted.
+      ManagedPolicyName: !Sub
+        - ${AWS::StackName}-boundary-${Id}
+        - Id: !Select [2, !Split ['/', !Ref AWS::StackId]]
+      Description: Permissions boundary of every role of an OpenCode cloud installation
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          # Session policies an admin chose at install (SessionPolicyArns) keep working, except
+          # for IAM.
+          - Sid: EverythingButIam
+            Effect: Allow
+            NotAction: [iam:*, organizations:*, account:*]
+            Resource: '*'
+          - Sid: ReadIam
+            Effect: Allow
+            Action: [iam:Get*, iam:List*]
+            Resource: '*'
+          - Sid: TokenIssuer
+            Effect: Allow
+            Action: iam:EnableOutboundWebIdentityFederation
+            Resource: '*'
+          - Sid: RolesOfTheStackKeepTheBoundary
+            Effect: Allow
+            Action:
+              - iam:CreateRole
+              - iam:PutRolePolicy
+              - iam:DeleteRolePolicy
+              - iam:AttachRolePolicy
+              - iam:DetachRolePolicy
+              - iam:PutRolePermissionsBoundary
+            Resource: !Sub arn:${AWS::Partition}:iam::${AWS::AccountId}:role/${AWS::StackName}-*
+            Condition:
+              StringEquals:
+                iam:PermissionsBoundary: !Sub
+                  - arn:${AWS::Partition}:iam::${AWS::AccountId}:policy/${AWS::StackName}-boundary-${Id}
+                  - Id: !Select [2, !Split ['/', !Ref AWS::StackId]]
+          - Sid: RolesOfTheStack
+            Effect: Allow
+            Action:
+              - iam:DeleteRole
+              - iam:UpdateAssumeRolePolicy
+              - iam:TagRole
+              - iam:UntagRole
+              - iam:PassRole
+            Resource: !Sub arn:${AWS::Partition}:iam::${AWS::AccountId}:role/${AWS::StackName}-*
+          - Sid: ServiceLinkedRoles
+            Effect: Allow
+            Action: iam:CreateServiceLinkedRole
+            Resource: !Sub arn:${AWS::Partition}:iam::${AWS::AccountId}:role/aws-service-role/*
+          - Sid: KeepTheBoundary
+            Effect: Deny
+            Action:
+              - iam:CreatePolicyVersion
+              - iam:DeletePolicy
+              - iam:DeletePolicyVersion
+              - iam:SetDefaultPolicyVersion
+              - iam:DeleteRolePermissionsBoundary
+            Resource: '*'
+
+  UpdaterRole:
+    Type: AWS::IAM::Role
+    Condition: IsRelease
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties:
+      PermissionsBoundary: !Ref Boundary
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal: { Service: cloudformation.amazonaws.com }
+            Action: sts:AssumeRole
+            Condition:
+              StringEquals: { aws:SourceAccount: !Ref AWS::AccountId }
+      Policies:
+        - PolicyName: update
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Sid: RolesOfTheStackWithTheBoundary
+                Effect: Allow
+                Action:
+                  - iam:CreateRole
+                  - iam:PutRolePolicy
+                  - iam:DeleteRolePolicy
+                  - iam:AttachRolePolicy
+                  - iam:DetachRolePolicy
+                  - iam:PutRolePermissionsBoundary
+                Resource: !Sub arn:${AWS::Partition}:iam::${AWS::AccountId}:role/${AWS::StackName}-*
+                Condition:
+                  StringEquals: { iam:PermissionsBoundary: !Ref Boundary }
+              - Sid: RolesOfTheStack
+                Effect: Allow
+                Action:
+                  - iam:DeleteRole
+                  - iam:GetRole
+                  - iam:GetRolePolicy
+                  - iam:ListRolePolicies
+                  - iam:ListAttachedRolePolicies
+                  - iam:UpdateAssumeRolePolicy
+                  - iam:TagRole
+                  - iam:UntagRole
+                Resource: !Sub arn:${AWS::Partition}:iam::${AWS::AccountId}:role/${AWS::StackName}-*
+              - Sid: HandRolesToTheServices
+                Effect: Allow
+                Action: iam:PassRole
+                Resource: !Sub arn:${AWS::Partition}:iam::${AWS::AccountId}:role/${AWS::StackName}-*
+                Condition:
+                  StringEquals:
+                    iam:PassedToService:
+                      - lambda.amazonaws.com
+                      - bedrock-agentcore.amazonaws.com
+              - Sid: ReadTheBoundary
+                Effect: Allow
+                Action:
+                  [iam:GetPolicy, iam:GetPolicyVersion, iam:ListPolicyVersions]
+                Resource: !Ref Boundary
+              - Sid: ServiceLinkedRoles
+                Effect: Allow
+                Action: iam:CreateServiceLinkedRole
+                Resource: !Sub arn:${AWS::Partition}:iam::${AWS::AccountId}:role/aws-service-role/*
+              - Sid: Functions
+                Effect: Allow
+                Action: lambda:*
+                Resource: !Sub arn:${AWS::Partition}:lambda:${AWS::Region}:${AWS::AccountId}:function:${NamePrefix}-*
+              - Sid: Tables
+                Effect: Allow
+                Action: dynamodb:*
+                Resource: !Sub arn:${AWS::Partition}:dynamodb:${AWS::Region}:${AWS::AccountId}:table/${AWS::StackName}-*
+              # The stack's two buckets get generated names: <stack name in lower case>-<id>-<random>.
+              - Sid: BucketsOfTheStack
+                Effect: Allow
+                Action: s3:*
+                Resource:
+                  - !Sub arn:${AWS::Partition}:s3:::*-sitebucket-*
+                  - !Sub arn:${AWS::Partition}:s3:::*-codebucket-*
+              - Sid: Releases
+                Effect: Allow
+                Action: s3:GetObject
+                Resource: 'arn:aws:s3:::<<RELEASE_BUCKET>>/*'
+              # CloudFront and AgentCore name their resources themselves.
+              - Sid: Distribution
+                Effect: Allow
+                Action: cloudfront:*
+                Resource: '*'
+              - Sid: Runtime
+                Effect: Allow
+                Action: bedrock-agentcore:*
+                Resource: '*'
+
+  # ---------- Web UI ----------
+  SiteBucket:
+    Type: AWS::S3::Bucket
+    Properties:
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+
+  SiteOac:
+    Type: AWS::CloudFront::OriginAccessControl
+    Properties:
+      OriginAccessControlConfig:
+        Name: !Sub ${NamePrefix}-site
+        OriginAccessControlOriginType: s3
+        SigningBehavior: always
+        SigningProtocol: sigv4
+
+  SiteBucketPolicy:
+    Type: AWS::S3::BucketPolicy
+    Properties:
+      Bucket: !Ref SiteBucket
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal: { Service: cloudfront.amazonaws.com }
+            Action: s3:GetObject
+            Resource: !Sub ${SiteBucket.Arn}/*
+            Condition:
+              StringEquals:
+                AWS:SourceArn: !Sub arn:aws:cloudfront::${AWS::AccountId}:distribution/${Distribution}
+
+  # Lambda code must come from a bucket in the stack's own region: the release's archives are
+  # copied here, which is what lets one public release bucket serve every region.
+  CodeBucket:
+    Type: AWS::S3::Bucket
+    Properties:
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+
+  # Takes a release into the stack: copies the Lambda archives into the code bucket and the web
+  # files (OpenCode web UI, sessions page, overlay script) into the site bucket.
+  # When the stack is deleted it empties both buckets, so that they can be deleted.
+  SiteDeployRole:
+    Type: AWS::IAM::Role
+    Properties:
+      PermissionsBoundary: !If [IsRelease, !Ref Boundary, !Ref AWS::NoValue]
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal: { Service: lambda.amazonaws.com }
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole
+      Policies:
+        - PolicyName: deploy
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action: s3:GetObject
+                Resource: 'arn:aws:s3:::<<RELEASE_BUCKET>>/<<RELEASE_PREFIX>>/*'
+              - Effect: Allow
+                Action: [s3:PutObject, s3:DeleteObject]
+                Resource:
+                  [!Sub '${SiteBucket.Arn}/*', !Sub '${CodeBucket.Arn}/*']
+              - Effect: Allow
+                Action: s3:ListBucket
+                Resource: [!GetAtt SiteBucket.Arn, !GetAtt CodeBucket.Arn]
+
+  SiteDeployFunction:
+    Type: AWS::Lambda::Function
+    Properties:
+      FunctionName: !Sub ${NamePrefix}-site-deploy
+      Runtime: nodejs22.x
+      Handler: index.handler
+      Timeout: 300
+      Role: !GetAtt SiteDeployRole.Arn
+      Code:
+        # template/site-deploy.ts, written in by scripts/build-template.ts
+        ZipFile: |
+          #include template/site-deploy.ts
+
+  SiteDeploy:
+    Type: Custom::SiteDeploy
+    Properties:
+      ServiceToken: !GetAtt SiteDeployFunction.Arn
+      ServiceTimeout: 360
+      ReleaseBucket: '<<RELEASE_BUCKET>>'
+      ReleasePrefix: '<<RELEASE_PREFIX>>'
+      SiteBucket: !Ref SiteBucket
+      CodeBucket: !Ref CodeBucket
+
+  # ---------- One public address ----------
+  RouterFunction:
+    Type: AWS::CloudFront::Function
+    Properties:
+      Name: !Sub ${NamePrefix}-router
+      AutoPublish: true
+      FunctionConfig:
+        Comment: Routes /s/<endpoint id>/ to that session VM and passes the public host to the portal
+        Runtime: cloudfront-js-2.0
+      # template/router.ts, written in by scripts/build-template.ts
+      FunctionCode: !Sub |
+        #include template/router.ts
+
+  Distribution:
+    Type: AWS::CloudFront::Distribution
+    Properties:
+      DistributionConfig:
+        Enabled: true
+        Comment: !Sub ${NamePrefix} OpenCode cloud sessions
+        HttpVersion: http2
+        PriceClass: PriceClass_100
+        DefaultRootObject: index.html
+        Origins:
+          - Id: site
+            DomainName: !GetAtt SiteBucket.RegionalDomainName
+            OriginAccessControlId: !GetAtt SiteOac.Id
+            S3OriginConfig: { OriginAccessIdentity: '' }
+          - Id: portal
+            DomainName: !Select [2, !Split ['/', !GetAtt PortalUrl.FunctionUrl]]
+            OriginAccessControlId: !GetAtt PortalOac.Id
+            CustomOriginConfig:
+              OriginProtocolPolicy: https-only
+              OriginSSLProtocols: [TLSv1.2]
+              OriginReadTimeout: 60
+          # Placeholder: the router function replaces the domain name with the session's endpoint.
+          - Id: session
+            DomainName: !Sub bedrock-agentcore.${AWS::Region}.amazonaws.com
+            CustomOriginConfig:
+              OriginProtocolPolicy: https-only
+              OriginSSLProtocols: [TLSv1.2]
+              OriginReadTimeout: 60
+        CacheBehaviors:
+          - PathPattern: /auth/*
+            TargetOriginId: portal
+            ViewerProtocolPolicy: https-only
+            # POST: the token sign-in form (GitHubMode token)
+            AllowedMethods: [GET, HEAD, OPTIONS, PUT, PATCH, POST, DELETE]
+            CachePolicyId: 4135ea2d-6df8-44a3-9df3-4b5a84be39ad # CachingDisabled
+            OriginRequestPolicyId: b689b0a8-53d0-40ab-baf2-68738e2966ac # AllViewerExceptHostHeader
+            FunctionAssociations:
+              - EventType: viewer-request
+                FunctionARN: !GetAtt RouterFunction.FunctionMetadata.FunctionARN
+          - PathPattern: /api/*
+            TargetOriginId: portal
+            ViewerProtocolPolicy: https-only
+            AllowedMethods: [GET, HEAD, OPTIONS, PUT, PATCH, POST, DELETE]
+            CachePolicyId: 4135ea2d-6df8-44a3-9df3-4b5a84be39ad
+            OriginRequestPolicyId: b689b0a8-53d0-40ab-baf2-68738e2966ac
+            FunctionAssociations:
+              - EventType: viewer-request
+                FunctionARN: !GetAtt RouterFunction.FunctionMetadata.FunctionARN
+          - PathPattern: /s/*
+            TargetOriginId: session
+            ViewerProtocolPolicy: https-only
+            AllowedMethods: [GET, HEAD, OPTIONS, PUT, PATCH, POST, DELETE]
+            CachePolicyId: 4135ea2d-6df8-44a3-9df3-4b5a84be39ad
+            OriginRequestPolicyId: b689b0a8-53d0-40ab-baf2-68738e2966ac
+            FunctionAssociations:
+              - EventType: viewer-request
+                FunctionARN: !GetAtt RouterFunction.FunctionMetadata.FunctionARN
+        DefaultCacheBehavior:
+          TargetOriginId: site
+          ViewerProtocolPolicy: redirect-to-https
+          AllowedMethods: [GET, HEAD]
+          CachePolicyId: 4135ea2d-6df8-44a3-9df3-4b5a84be39ad
+
+Outputs:
+  TokenIssuer:
+    Description: Issuer of the sign-in tokens (this account's IAM outbound identity federation)
+    Value: !GetAtt TokenIssuer.Issuer
+  Address:
+    Description: Open this address in a browser
+    Value: !Sub https://${Distribution.DomainName}
+  GitHubCallbackUrl:
+    Description: 'Modes app and oauth: set this as the callback URL of the GitHub App or OAuth App'
+    Value: !Sub https://${Distribution.DomainName}/auth/callback
+  RuntimeArn:
+    Value: !GetAtt Runtime.AgentRuntimeArn
+  TokenUrl:
+    Value: !GetAtt TokenUrl.FunctionUrl
+  SessionsTable:
+    Value: !Ref SessionsTable
+  Version:
+    Description: The release this installation runs (empty for a build of your own) and its OpenCode
+    Value: '<<RELEASE_VERSION>> (OpenCode <<OPENCODE_VERSION>>, files <<RELEASE_PREFIX>>)'

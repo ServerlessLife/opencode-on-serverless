@@ -1,0 +1,46 @@
+# Starts a task on an OpenCode cloud installation from a workflow: a session for this repository
+# that begins working on the prompt. The job needs `permissions: id-token: write`; no secret is
+# stored in GitHub. An admin must allow tasks for a repository entry of it under Settings.
+name: Start an OpenCode cloud task
+description: Starts an OpenCode session in the cloud that works on a prompt for this repository
+inputs:
+  url:
+    description: Address of the installation, e.g. https://d123.cloudfront.net
+    required: true
+  prompt:
+    description: What the agent should do (say so if it should push a branch or open a pull request)
+    required: true
+  model:
+    description: Model as OpenCode names it, <provider>/<model>; empty for the default
+    required: false
+    default: ''
+  entry:
+    description: >-
+      Name of the repository entry in Settings to use, when several entries of this repository
+      allow tasks; empty when only one does
+    required: false
+    default: ''
+outputs:
+  name:
+    description: Name of the session
+    value: ${{ steps.start.outputs.name }}
+  branch:
+    description: Branch the session works on
+    value: ${{ steps.start.outputs.branch }}
+  url:
+    description: Where the person who started the run finds the session
+    value: ${{ steps.start.outputs.url }}
+runs:
+  using: composite
+  steps:
+    - uses: actions/setup-node@v4
+      with:
+        node-version: 24
+    - id: start
+      shell: bash
+      env:
+        TASK_URL: ${{ inputs.url }}
+        TASK_PROMPT: ${{ inputs.prompt }}
+        TASK_MODEL: ${{ inputs.model }}
+        TASK_ENTRY: ${{ inputs.entry }}
+      run: node "$GITHUB_ACTION_PATH/start-task.ts"

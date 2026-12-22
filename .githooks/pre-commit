@@ -1,0 +1,4 @@
+#!/bin/sh
+# The lint and format checks of the Test workflow, before every commit. `npm ci` switches the
+# hook on (the "prepare" script points git at this folder). Fix formatting with `npm run format`.
+npm run --silent lint && npm run --silent format:check

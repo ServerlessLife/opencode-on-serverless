@@ -1,0 +1,45 @@
+# The website www.oc-serverless.com: built from docs/ with VitePress. A pull request only builds
+# it (a dead link fails); main also publishes it to GitHub Pages, once the repository is public.
+# Setup: docs/contributing/development.md, "Documentation and website".
+name: Website
+on:
+  push:
+    branches: [main]
+    paths:
+      [docs/**, package.json, package-lock.json, .github/workflows/website.yml]
+  pull_request:
+    paths:
+      [docs/**, package.json, package-lock.json, .github/workflows/website.yml]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with: { fetch-depth: 0 } # The dates of last change, on the pages and in the sitemap
+      - uses: actions/setup-node@v4
+        with: { node-version: 24, cache: npm }
+      - run: npm ci
+      - run: npm run docs:build
+      - uses: actions/upload-pages-artifact@v3
+        if: github.ref == 'refs/heads/main'
+        with: { path: docs/.vitepress/dist }
+
+  deploy:
+    needs: build
+    if: github.ref == 'refs/heads/main' && !github.event.repository.private
+    runs-on: ubuntu-latest
+    permissions:
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    concurrency:
+      group: pages
+      cancel-in-progress: false
+    steps:
+      - uses: actions/deploy-pages@v4
+        id: deployment

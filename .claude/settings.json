@@ -1,0 +1,61 @@
+{
+  "hooks": {
+    "SessionStart": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "\"$CLAUDE_PROJECT_DIR\"/claude-vm/session-start.sh",
+            "timeout": 900
+          }
+        ]
+      }
+    ]
+  },
+  "permissions": {
+    "deny": [
+      "mcp__claude-artifacts__db_get",
+      "mcp__claude-artifacts__db_list",
+      "mcp__claude-artifacts__db_query",
+      "mcp__claude-artifacts__db_write",
+      "mcp__claude-artifacts__db_str_replace",
+      "mcp__claude-artifacts__db_rules_get",
+      "mcp__claude-artifacts__db_profiles",
+      "mcp__claude-artifacts__db_whoami",
+      "mcp__claude-artifacts__db_usage",
+      "mcp__claude-artifacts__declare_capabilities",
+      "mcp__claude-artifacts__describe_capabilities",
+      "mcp__claude-artifacts__read_comments",
+      "mcp__claude-artifacts__read_all_comments",
+      "mcp__claude-artifacts__reply_comment",
+      "mcp__claude-artifacts__reply_shared_comment",
+      "mcp__claude-artifacts__resolve_comment",
+      "mcp__claude-artifacts__read_shared_artifact",
+      "mcp__claude-code-remote__create_session",
+      "mcp__claude-code-remote__send_message",
+      "mcp__claude-code-remote__list_sessions",
+      "mcp__claude-code-remote__archive_session",
+      "mcp__claude-code-remote__unarchive_session",
+      "mcp__claude-code-remote__interrupt_session",
+      "mcp__claude-code-remote__set_session_title",
+      "mcp__claude-code-remote__set_session_tags",
+      "mcp__claude-code-remote__resolve_project_session",
+      "mcp__claude-code-remote__list_events",
+      "mcp__claude-code-remote__get_event",
+      "mcp__claude-code-remote__list_environments",
+      "mcp__claude-code-remote__get_environment",
+      "mcp__claude-code-remote__create_environment",
+      "mcp__claude-code-remote__update_environment",
+      "mcp__claude-code-remote__switch_environment",
+      "mcp__claude-code-remote__list_repos",
+      "mcp__claude-code-remote__add_repo",
+      "mcp__claude-code-remote__register_repo_root",
+      "mcp__claude-code-remote__confirm_repository_trust",
+      "mcp__claude-code-remote__list_computer_folders",
+      "mcp__claude-code-remote__request_computer_folder",
+      "mcp__claude-code-remote__request_credential",
+      "mcp__claude-code-remote__watch_url",
+      "mcp__claude-code-remote__unwatch_url"
+    ]
+  }
+}

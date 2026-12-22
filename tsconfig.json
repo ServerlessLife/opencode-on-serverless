@@ -1,0 +1,35 @@
+{
+  // One program for everything. Node runs the sources directly (type stripping), so only
+  // syntax that can be erased is allowed: no enums, namespaces or parameter properties.
+  "compilerOptions": {
+    "target": "ES2023",
+    "lib": ["ES2023", "DOM", "DOM.Iterable"],
+    "module": "NodeNext",
+    "moduleResolution": "NodeNext",
+    "types": ["node"],
+    "strict": true,
+    "noUncheckedIndexedAccess": true,
+    "noImplicitOverride": true,
+    "noFallthroughCasesInSwitch": true,
+    "erasableSyntaxOnly": true,
+    "verbatimModuleSyntax": true,
+    "allowImportingTsExtensions": true,
+    "rewriteRelativeImportExtensions": true,
+    "skipLibCheck": true,
+    "noEmit": true
+  },
+  "include": [
+    "lambda",
+    "image",
+    "web",
+    "cli",
+    ".github/actions",
+    "tests",
+    "template",
+    "scripts",
+    "claude-vm",
+    "project-account",
+    "docs/.vitepress/*.ts",
+    "docs/.vitepress/theme"
+  ]
+}

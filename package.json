@@ -1,0 +1,37 @@
+{
+  "name": "opencode-on-serverless-dev",
+  "private": true,
+  "description": "Development tooling: type check, build of what Node cannot run directly, local tests",
+  "license": "MPL-2.0",
+  "type": "module",
+  "scripts": {
+    "prepare": "git config core.hooksPath .githooks || true",
+    "typecheck": "tsc --noEmit",
+    "lint": "oxlint",
+    "format": "oxfmt",
+    "format:check": "oxfmt --check",
+    "build": "tsc -p tsconfig.build.json",
+    "docs:dev": "vitepress dev docs",
+    "docs:build": "vitepress build docs",
+    "docs:preview": "vitepress preview docs",
+    "test": "cd tests && node --import ./hook.ts portal-app.ts && node --import ./hook.ts token-app.ts && node --import ./hook.ts portal-token-oauth.ts token && node --import ./hook.ts portal-token-oauth.ts oauth && node --import ./hook.ts tasks.ts token && node --import ./hook.ts tasks.ts oauth && node --import ./hook.ts broker.ts && node release.ts && node action.ts"
+  },
+  "devDependencies": {
+    "@aws-sdk/client-cloudformation": "^3.1194.0",
+    "@aws-sdk/client-dynamodb": "^3",
+    "@aws-sdk/client-iam": "^3.1194.0",
+    "@aws-sdk/client-lambda": "^3",
+    "@aws-sdk/client-s3": "^3.1194.0",
+    "@aws-sdk/client-ssm": "^3",
+    "@aws-sdk/client-sts": "^3",
+    "@types/aws-lambda": "^8",
+    "@types/node": "^24",
+    "oxfmt": "^0.83.0",
+    "oxlint": "^1.98.0",
+    "typescript": "^5.9",
+    "vitepress": "^1.6.4"
+  },
+  "engines": {
+    "node": ">=24"
+  }
+}

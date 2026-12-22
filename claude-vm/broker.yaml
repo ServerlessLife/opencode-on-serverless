@@ -1,0 +1,146 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: >-
+  Claude VM: AWS access for Claude Code cloud sessions (claude.ai/code) that develop this
+  project. A Lambda behind a function URL issues 1 h read-only credentials of the VM role to a
+  caller with the bearer token; no AWS key or long-lived secret enters the VM. See
+  claude-vm/README.md.
+
+# This is the source of the template: scripts/build-template.ts writes the deployable one, with
+# the code of claude-vm/broker.ts in place of the #include line (claude-vm/README.md, "Deploy").
+
+Parameters:
+  TokenParameter:
+    Type: String
+    Default: /claude-vm/broker-token
+    AllowedPattern: '^/[A-Za-z0-9_.\-/]+$'
+    Description: Parameter Store SecureString with the bearer token (written by claude-vm/rotate-token.ts)
+
+Resources:
+  BrokerLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      RetentionInDays: 90
+
+  BrokerRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal: { Service: lambda.amazonaws.com }
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: broker
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Sid: Logs
+                Effect: Allow
+                Action: [logs:CreateLogStream, logs:PutLogEvents]
+                Resource: !GetAtt BrokerLogGroup.Arn
+              - Sid: ReadToken
+                Effect: Allow
+                Action: ssm:GetParameter
+                Resource: !Sub arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:parameter${TokenParameter}
+
+  # What a Claude VM may do: read the account, but not values that are secrets. ReadOnlyAccess
+  # allows reading every Parameter Store value (the broker token, every installation's GitHub
+  # key, tokens and model keys) and every DynamoDB item (the sessions table holds the sessions'
+  # passwords); the statements below take that back.
+  VmRole:
+    Type: AWS::IAM::Role
+    Properties:
+      MaxSessionDuration: 3600
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal: { AWS: !GetAtt BrokerRole.Arn }
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - !Sub arn:${AWS::Partition}:iam::aws:policy/ReadOnlyAccess
+      Policies:
+        - PolicyName: no-secrets
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Sid: NoParameterValues
+                Effect: Deny
+                Action:
+                  - ssm:GetParameter
+                  - ssm:GetParameters
+                  - ssm:GetParameterHistory
+                  - ssm:GetParametersByPath
+                Resource: '*'
+              - Sid: NoTableItems
+                Effect: Deny
+                Action:
+                  - dynamodb:GetItem
+                  - dynamodb:BatchGetItem
+                  - dynamodb:Query
+                  - dynamodb:Scan
+                  - dynamodb:PartiQLSelect
+                  - dynamodb:GetRecords
+                  - dynamodb:ExportTableToPointInTime
+                Resource: '*'
+              - Sid: NoSecretValues
+                Effect: Deny
+                Action: secretsmanager:GetSecretValue
+                Resource: '*'
+
+  BrokerFunction:
+    Type: AWS::Lambda::Function
+    Properties:
+      Description: Issues read-only credentials to Claude Code cloud sessions (claude-vm/README.md)
+      Runtime: nodejs24.x
+      Architectures: [arm64]
+      Handler: index.handler
+      MemorySize: 256
+      Timeout: 10
+      # The kill switch sets this to 0 (claude-vm/README.md).
+      ReservedConcurrentExecutions: 5
+      Role: !GetAtt BrokerRole.Arn
+      LoggingConfig: { LogGroup: !Ref BrokerLogGroup }
+      Environment:
+        Variables:
+          ROLE_ARN: !GetAtt VmRole.Arn
+          TOKEN_PARAMETER: !Ref TokenParameter
+      Code:
+        # claude-vm/broker.ts, written in by scripts/build-template.ts
+        ZipFile: |
+          #include claude-vm/broker.ts
+
+  # The token is the authorization: the claude.ai proxy adds it (a network secret).
+  BrokerUrl:
+    Type: AWS::Lambda::Url
+    Properties:
+      AuthType: NONE
+      TargetFunctionArn: !GetAtt BrokerFunction.Arn
+
+  BrokerUrlPermission:
+    Type: AWS::Lambda::Permission
+    Properties:
+      FunctionName: !Ref BrokerFunction
+      Action: lambda:InvokeFunctionUrl
+      Principal: '*'
+      FunctionUrlAuthType: NONE
+
+  BrokerInvokePermission:
+    Type: AWS::Lambda::Permission
+    Properties:
+      FunctionName: !Ref BrokerFunction
+      Action: lambda:InvokeFunction
+      Principal: '*'
+      InvokedViaFunctionUrl: true
+
+Outputs:
+  BrokerUrl:
+    Description: CLAUDE_VM_BROKER_URL of the claude.ai environment; its host is the network secret's host
+    Value: !GetAtt BrokerUrl.FunctionUrl
+  BrokerFunction:
+    Description: The function the kill switch stops
+    Value: !Ref BrokerFunction
+  VmRoleName:
+    Description: The role whose active sessions to revoke after the kill switch
+    Value: !Ref VmRole

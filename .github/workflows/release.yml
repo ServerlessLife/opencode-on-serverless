@@ -1,0 +1,45 @@
+# Publishes a release when a version tag (v1.2.0) is pushed: the session image to ECR Public, the
+# archives and the template to the public release bucket, the release added to the bucket's
+# releases.json (installations offer it in Settings), and a GitHub release with the launch link.
+# It takes effect once this folder is the root of its own repository. Repository variables:
+#   RELEASE_ROLE_ARN   role the workflow assumes through GitHub's OIDC provider (may push to the
+#                      ECR Public repository and write to the release bucket)
+#   RELEASE_BUCKET     bucket whose objects everyone may read
+#   IMAGE_REPOSITORY   public.ecr.aws/<alias>/<name>
+name: Release
+on:
+  push:
+    tags: ['v*']
+permissions:
+  id-token: write
+  contents: write
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with: { node-version: 24 }
+      - uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ vars.RELEASE_ROLE_ARN }}
+          aws-region: us-east-1 # ECR Public signs in here only
+      - name: Session image
+        run: |
+          source ./versions.env
+          aws ecr-public get-login-password | docker login --username AWS --password-stdin public.ecr.aws
+          docker build --platform linux/amd64 --tag "$IMAGE:$GITHUB_REF_NAME" \
+            --build-arg OPENCODE_VERSION="$OPENCODE_VERSION" \
+            --build-arg PLAYWRIGHT_VERSION="$PLAYWRIGHT_VERSION" image
+          docker push "$IMAGE:$GITHUB_REF_NAME"
+        env:
+          IMAGE: ${{ vars.IMAGE_REPOSITORY }}
+      - name: Archives, template and launch link
+        run: ./release.sh "$GITHUB_REF_NAME" "$RELEASE_BUCKET" "$IMAGE:$GITHUB_REF_NAME" "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/releases/tag/$GITHUB_REF_NAME" | tee launch.txt
+        env:
+          RELEASE_BUCKET: ${{ vars.RELEASE_BUCKET }}
+          IMAGE: ${{ vars.IMAGE_REPOSITORY }}
+      - name: GitHub release
+        run: gh release create "$GITHUB_REF_NAME" --title "$GITHUB_REF_NAME" --notes-file launch.txt
+        env:
+          GH_TOKEN: ${{ github.token }}

@@ -1,0 +1,12 @@
+{
+  // What Node cannot run from source: the browser pages, the Lambdas (the Lambda runtime looks
+  // for a JavaScript handler file) and the installer (Node does not strip types inside
+  // node_modules, where npx puts it). Output: dist/web, dist/lambda/<name>, dist/cli.
+  "extends": "./tsconfig.json",
+  "compilerOptions": {
+    "noEmit": false,
+    "outDir": "dist",
+    "rootDir": "."
+  },
+  "include": ["lambda", "web", "cli"]
+}
