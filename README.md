@@ -14,7 +14,7 @@
       <source media="(prefers-color-scheme: dark)" srcset="docs/public/author-logo-dark.svg">
       <img src="docs/public/author-logo-light.svg" width="40" alt="">
     </picture><br>
-    By Serverless Life
+    By ServerlessLife
   </a>
 </p>
 
@@ -55,5 +55,5 @@ deploys. It is not built by the OpenCode team and is not affiliated with, endors
 
 ## Licence
 
-[Mozilla Public License 2.0](LICENSE). By [Serverless Life](https://www.serverlesslife.com). AWS and Amazon
+[Mozilla Public License 2.0](LICENSE). By [ServerlessLife](https://www.serverlesslife.com). AWS and Amazon
 Bedrock are trademarks of Amazon.com, Inc. or its affiliates.

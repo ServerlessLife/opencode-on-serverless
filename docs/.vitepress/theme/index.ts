@@ -26,7 +26,7 @@ const footer = () =>
       'OpenCode team and is not affiliated with, endorsed or sponsored by Anomaly. AWS and Amazon ',
       'Bedrock are trademarks of Amazon.com, Inc. or its affiliates.',
     ]),
-    h('p', authorLink('By Serverless Life')),
+    h('p', authorLink('By ServerlessLife')),
     h('p', [
       'Released under the ',
       h(
@@ -55,7 +55,7 @@ const theme: Theme = {
           }),
         ),
       'home-hero-actions-after': () =>
-        h('p', { class: 'hero-author' }, authorLink('By Serverless Life')),
+        h('p', { class: 'hero-author' }, authorLink('By ServerlessLife')),
       'sidebar-nav-after': () => authorLink('www.serverlesslife.com'),
       'doc-after': footer,
       'layout-bottom': () => h('div', { class: 'home-only' }, [footer()]),

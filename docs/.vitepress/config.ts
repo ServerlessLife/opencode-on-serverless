@@ -76,7 +76,7 @@ function structuredData(page: string, title: string, description: string) {
         offers: { '@type': 'Offer', price: '0', priceCurrency: 'USD' },
         author: {
           '@type': 'Organization',
-          name: 'Serverless Life',
+          name: 'ServerlessLife',
           url: 'https://www.serverlesslife.com',
         },
       },
@@ -186,7 +186,7 @@ export default defineConfig({
             .join(''),
         },
         link: 'https://www.serverlesslife.com',
-        ariaLabel: 'Serverless Life',
+        ariaLabel: 'ServerlessLife',
       },
       { icon: 'github', link: REPOSITORY },
     ],
